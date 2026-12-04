@@ -141,6 +141,40 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Vec<u8>, Vec<Diagnost
     }
 }
 
+// The module is handled as it would be in a bundle, so one that a bundle would
+// leave untouched is returned as it is.
+pub fn compress_one(
+    url: &str,
+    kind: Option<&str>,
+    input: &[u8],
+    options: &Options,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    let source_type = match handling(kind, url) {
+        Handling::JavaScript(source_type) => source_type,
+        Handling::Json if options.flags & WHITESPACE != 0 => {
+            return Ok(strip_json_whitespace(input));
+        }
+        Handling::Json | Handling::Verbatim => return Ok(input.to_vec()),
+    };
+
+    let pipeline = Pipeline::new(options)?;
+
+    let Ok(source) = std::str::from_utf8(input) else {
+        return Err(vec![Diagnostic::new(url, "Module is not valid UTF-8")]);
+    };
+
+    let allocator = Allocator::default();
+
+    compress_module(&allocator, source, source_type, &pipeline)
+        .map(String::into_bytes)
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(|error| Diagnostic::from_oxc(url, error))
+                .collect()
+        })
+}
+
 enum Handling {
     JavaScript(SourceType),
     Json,

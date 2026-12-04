@@ -62,20 +62,61 @@ pub unsafe extern "C" fn bare_bundle_compress(
     result: *mut bare_bundle_compress_result_t,
 ) -> i32 {
     let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
-        let options = &*options;
+        compress::compress(slice_or_empty(input, len), &parse_options(&*options))
+    }));
 
-        let options = Options {
+    unsafe { finish(outcome, result) }
+}
+
+/// Compress the single module at `url`, of type `kind`, or of the type its
+/// extension implies if `kind` is empty.
+///
+/// # Safety
+///
+/// `options`, `url`, `kind` and `result` must be valid pointers, and `input`
+/// must point to `len` readable bytes that are not modified for the duration
+/// of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bare_bundle_compress_module(
+    options: *const bare_bundle_compress_options_t,
+    url: *const bare_bundle_compress_string_t,
+    kind: *const bare_bundle_compress_string_t,
+    input: *const u8,
+    len: usize,
+    result: *mut bare_bundle_compress_result_t,
+) -> i32 {
+    let outcome = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let url = to_string(&*url);
+        let kind = to_string(&*kind);
+
+        compress::compress_one(
+            &url,
+            (!kind.is_empty()).then_some(kind.as_str()),
+            slice_or_empty(input, len),
+            &parse_options(&*options),
+        )
+    }));
+
+    unsafe { finish(outcome, result) }
+}
+
+unsafe fn parse_options(options: &bare_bundle_compress_options_t) -> Options {
+    unsafe {
+        Options {
             flags: options.flags,
             target: to_string(&options.target),
             defines: slice_or_empty(options.defines, options.defines_len)
                 .iter()
                 .map(|define| (to_string(&define.key), to_string(&define.value)))
                 .collect(),
-        };
+        }
+    }
+}
 
-        compress::compress(slice_or_empty(input, len), &options)
-    }));
-
+unsafe fn finish(
+    outcome: std::thread::Result<Result<Vec<u8>, Vec<Diagnostic>>>,
+    result: *mut bare_bundle_compress_result_t,
+) -> i32 {
     let (data, diagnostics) = match outcome {
         Ok(Ok(data)) => (data, Vec::new()),
         Ok(Err(diagnostics)) => (Vec::new(), diagnostics),

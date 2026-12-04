@@ -51,6 +51,9 @@ typedef struct {
 int
 bare_bundle_compress(const bare_bundle_compress_options_t *options, const uint8_t *input, size_t len, bare_bundle_compress_result_t *result);
 
+int
+bare_bundle_compress_module(const bare_bundle_compress_options_t *options, const bare_bundle_compress_string_t *url, const bare_bundle_compress_string_t *kind, const uint8_t *input, size_t len, bare_bundle_compress_result_t *result);
+
 void
 bare_bundle_compress_result_free(bare_bundle_compress_result_t *result);
 
@@ -214,15 +217,11 @@ bare_bundle_compress__on_finalize(js_env_t *env, void *data, void *finalize_hint
   free(result);
 }
 
-static js_value_t *
-bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
+// Reads the input from `argv[0]`, `argv[1]` and `argv[2]` as a buffer, an
+// offset and a length. Throws and returns -1 if they are not valid.
+static int
+bare_bundle_compress__get_input(js_env_t *env, js_value_t **argv, const uint8_t **input, size_t *input_len, uint8_t **copy) {
   int err;
-
-  size_t argc = 6;
-  js_value_t *argv[6];
-
-  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
-  assert(err == 0);
 
   bool is_arraybuffer;
   err = js_is_arraybuffer(env, argv[0], &is_arraybuffer);
@@ -236,7 +235,7 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
     err = js_throw_type_error(env, NULL, "Input must be a buffer");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
   void *data;
@@ -255,7 +254,7 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
     err = js_throw_type_error(env, NULL, "Offset must be a number");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
   int64_t len;
@@ -263,82 +262,93 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
     err = js_throw_type_error(env, NULL, "Length must be a number");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
   if (offset < 0 || len < 0 || (uint64_t) offset + (uint64_t) len > byte_len) {
     err = js_throw_range_error(env, NULL, "Offset and length are out of bounds");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
+  *input = (const uint8_t *) data + offset;
+  *input_len = (size_t) len;
+  *copy = NULL;
+
+  // The compressor reads the input as UTF-8 text and must not see it change
+  // while it works, which shared memory would allow. Compress a private copy.
+  if (is_sharedarraybuffer && len > 0) {
+    *copy = malloc((size_t) len);
+
+    if (*copy == NULL) {
+      err = js_throw_error(env, NULL, "Out of memory");
+      assert(err == 0);
+
+      return -1;
+    }
+
+    memcpy(*copy, *input, (size_t) len);
+
+    *input = *copy;
+  }
+
+  return 0;
+}
+
+static void
+bare_bundle_compress__free_options(bare_bundle_compress_options_t *options) {
+  free((void *) options->target.data);
+  bare_bundle_compress__free_defines((bare_bundle_compress_define_t *) options->defines, options->defines_len);
+}
+
+// Reads the options from `argv[0]`, `argv[1]` and `argv[2]` as the flags, the
+// target and the defines. Throws and returns -1 if they are not valid.
+static int
+bare_bundle_compress__get_options(js_env_t *env, js_value_t **argv, bare_bundle_compress_options_t *options) {
+  int err;
+
   int64_t flags;
-  if (bare_bundle_compress__get_int64(env, argv[3], &flags) < 0 || flags < 0 || flags > UINT32_MAX) {
+  if (bare_bundle_compress__get_int64(env, argv[0], &flags) < 0 || flags < 0 || flags > UINT32_MAX) {
     err = js_throw_type_error(env, NULL, "Flags must be a number");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
   bare_bundle_compress_string_t target;
-  if (bare_bundle_compress__get_string(env, argv[4], &target) < 0) {
+  if (bare_bundle_compress__get_string(env, argv[1], &target) < 0) {
     err = js_throw_type_error(env, NULL, "Target must be a string");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
   bare_bundle_compress_define_t *defines;
   size_t defines_len;
 
-  if (bare_bundle_compress__get_defines(env, argv[5], &defines, &defines_len) < 0) {
+  if (bare_bundle_compress__get_defines(env, argv[2], &defines, &defines_len) < 0) {
     free((void *) target.data);
 
     err = js_throw_type_error(env, NULL, "Defines must be an array of string pairs");
     assert(err == 0);
 
-    return NULL;
+    return -1;
   }
 
-  const uint8_t *input = (const uint8_t *) data + offset;
-
-  // The compressor reads the input as UTF-8 text and must not see it change
-  // while it works, which shared memory would allow. Compress a private copy.
-  uint8_t *copy = NULL;
-
-  if (is_sharedarraybuffer && len > 0) {
-    copy = malloc((size_t) len);
-
-    if (copy == NULL) {
-      free((void *) target.data);
-      bare_bundle_compress__free_defines(defines, defines_len);
-
-      err = js_throw_error(env, NULL, "Out of memory");
-      assert(err == 0);
-
-      return NULL;
-    }
-
-    memcpy(copy, input, (size_t) len);
-
-    input = copy;
-  }
-
-  bare_bundle_compress_options_t options = {
+  *options = (bare_bundle_compress_options_t){
     .flags = (uint32_t) flags,
     .target = target,
     .defines = defines,
     .defines_len = defines_len,
   };
 
-  bare_bundle_compress_result_t result;
-  int status = bare_bundle_compress(&options, input, (size_t) len, &result);
+  return 0;
+}
 
-  free(copy);
-
-  free((void *) target.data);
-  bare_bundle_compress__free_defines(defines, defines_len);
+static js_value_t *
+bare_bundle_compress__create_output(js_env_t *env, int status, bare_bundle_compress_result_t *result) {
+  int err;
 
   js_value_t *output;
   err = js_create_object(env, &output);
@@ -348,7 +358,7 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
     bare_bundle_compress_result_t *owned = malloc(sizeof(bare_bundle_compress_result_t));
 
     if (owned == NULL) {
-      bare_bundle_compress_result_free(&result);
+      bare_bundle_compress_result_free(result);
 
       err = js_throw_error(env, NULL, "Out of memory");
       assert(err == 0);
@@ -356,7 +366,7 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
       return NULL;
     }
 
-    *owned = result;
+    *owned = *result;
 
     js_value_t *arraybuffer;
     err = js_create_external_arraybuffer(env, (void *) owned->data, owned->len, bare_bundle_compress__on_finalize, owned, &arraybuffer);
@@ -370,9 +380,9 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
     err = js_set_named_property(env, output, "buffer", arraybuffer);
     if (err < 0) return NULL;
   } else {
-    js_value_t *diagnostics = bare_bundle_compress__create_diagnostics(env, &result);
+    js_value_t *diagnostics = bare_bundle_compress__create_diagnostics(env, result);
 
-    bare_bundle_compress_result_free(&result);
+    bare_bundle_compress_result_free(result);
 
     if (diagnostics == NULL) return NULL;
 
@@ -381,6 +391,97 @@ bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
   }
 
   return output;
+}
+
+static js_value_t *
+bare_bundle_compress_compress(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 6;
+  js_value_t *argv[6];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  const uint8_t *input;
+  size_t len;
+  uint8_t *copy;
+  if (bare_bundle_compress__get_input(env, argv, &input, &len, &copy) < 0) return NULL;
+
+  bare_bundle_compress_options_t options;
+  if (bare_bundle_compress__get_options(env, &argv[3], &options) < 0) {
+    free(copy);
+
+    return NULL;
+  }
+
+  bare_bundle_compress_result_t result;
+  int status = bare_bundle_compress(&options, input, len, &result);
+
+  free(copy);
+
+  bare_bundle_compress__free_options(&options);
+
+  return bare_bundle_compress__create_output(env, status, &result);
+}
+
+static js_value_t *
+bare_bundle_compress_compress_module(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 8;
+  js_value_t *argv[8];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bare_bundle_compress_string_t url;
+  if (bare_bundle_compress__get_string(env, argv[6], &url) < 0) {
+    err = js_throw_type_error(env, NULL, "URL must be a string");
+    assert(err == 0);
+
+    return NULL;
+  }
+
+  bare_bundle_compress_string_t kind;
+  if (bare_bundle_compress__get_string(env, argv[7], &kind) < 0) {
+    free((void *) url.data);
+
+    err = js_throw_type_error(env, NULL, "Type must be a string");
+    assert(err == 0);
+
+    return NULL;
+  }
+
+  const uint8_t *input;
+  size_t len;
+  uint8_t *copy;
+  if (bare_bundle_compress__get_input(env, argv, &input, &len, &copy) < 0) {
+    free((void *) url.data);
+    free((void *) kind.data);
+
+    return NULL;
+  }
+
+  bare_bundle_compress_options_t options;
+  if (bare_bundle_compress__get_options(env, &argv[3], &options) < 0) {
+    free(copy);
+    free((void *) url.data);
+    free((void *) kind.data);
+
+    return NULL;
+  }
+
+  bare_bundle_compress_result_t result;
+  int status = bare_bundle_compress_module(&options, &url, &kind, input, len, &result);
+
+  free(copy);
+  free((void *) url.data);
+  free((void *) kind.data);
+
+  bare_bundle_compress__free_options(&options);
+
+  return bare_bundle_compress__create_output(env, status, &result);
 }
 
 static js_value_t *
@@ -397,6 +498,7 @@ bare_bundle_compress_exports(js_env_t *env, js_value_t *exports) {
   }
 
   V("compress", bare_bundle_compress_compress)
+  V("compressModule", bare_bundle_compress_compress_module)
 #undef V
 
 #define V(name, n) \

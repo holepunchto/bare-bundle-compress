@@ -2,6 +2,7 @@ const test = require('brittle')
 const Bundle = require('bare-bundle')
 const compile = require('bare-bundle-compile')
 const compress = require('.')
+const compressModule = require('./module')
 
 test('compressed bundle evaluates to the same exports', (t) => {
   const bundle = new Bundle()
@@ -148,3 +149,29 @@ test('syntax errors report the module and position', (t) => {
 function sources(bundle) {
   return Object.fromEntries([...bundle].map(([key, data]) => [key, data.toString()]))
 }
+
+test('a module is compressed with its defines replaced', (t) => {
+  const result = compressModule(
+    'file:///app/main.js',
+    "if (process.env.NODE_ENV !== 'production') console.log('development')\nmodule.exports = 6 * 7",
+    { defines: { 'process.env.NODE_ENV': '"production"' } }
+  )
+
+  t.is(result.extension, '.js')
+  t.is(result.source.toString(), 'module.exports=42;')
+})
+
+test('a JSON module loses its whitespace, and other files are returned as they are', (t) => {
+  t.is(compressModule('file:///app/data.json', '{ "a": 1 }').source.toString(), '{"a":1}')
+  t.is(compressModule('file:///app/notes.md', '#  Notes ').source.toString(), '#  Notes ')
+})
+
+test('a module that cannot be compressed is reported where the problem is', (t) => {
+  try {
+    compressModule('file:///app/broken.js', 'const a = 1\nlet = ;')
+    t.fail('should throw')
+  } catch (err) {
+    t.ok(err instanceof SyntaxError)
+    t.is(err.message, 'Unexpected token at file:///app/broken.js:2:7')
+  }
+})
